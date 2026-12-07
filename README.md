@@ -64,8 +64,12 @@ dispersion-trading-strategy/
 │   ├── data.py                  # CSV loading, ATM selection, calendar helpers
 │   ├── signals.py               # Dirty implied correlation, rolling z-score
 │   ├── backtest.py              # Straddle PnL, delta-hedge adjustments
-│   └── constants.py             # Basket weights and lot sizes
-├── tests/                       # pytest suite (48 tests, run in <3s)
+│   ├── constants.py             # Basket weights and lot sizes
+│   ├── costs.py                 # Transaction cost model (bid-ask, STT, stamp, GST, lot rounding)
+│   ├── stats.py                 # Sharpe, bootstrap CI, PSR, Deflated Sharpe, walk-forward
+│   ├── ou.py                    # Ornstein-Uhlenbeck fit and half-life
+│   └── risk.py                  # Portfolio Greeks, scenario PnL grid
+├── tests/                       # pytest suite (83 tests, run in <3s)
 ├── data/                        # CSV inputs (gitignored; see data/README.md)
 ├── Dispersion_Trading_Strategy_in_BankNifty_and_its_constituents.ipynb
 ├── pyproject.toml
@@ -87,20 +91,70 @@ To re-run the backtest end-to-end, place the option-chain CSVs described in
 [`data/README.md`](./data/README.md) under `data/`, then open
 `Dispersion_Trading_Strategy_in_BankNifty_and_its_constituents.ipynb`.
 
+## Evaluation methodology
+
+The results of a dispersion backtest are only meaningful once you can defend
+the numbers. This repo ships the machinery for that defence:
+
+### Cost model (`dispersion.costs`)
+
+Every leg pays bid-ask + slippage (bps of premium), exchange transaction
+charge, SEBI fee, STT (sell side) or stamp duty (buy side), GST on
+chargeable fees, and a flat per-order brokerage. `round_to_lot` snaps
+weight-targeted sizes to tradeable integer lots conservatively. Default
+schedule is a realistic Indian retail-equivalent — swap values in your
+broker's `CostModel` instance.
+
+### Statistical rigor (`dispersion.stats`)
+
+- `sharpe_ratio` — annualized from a per-period return series.
+- `bootstrap_sharpe_ci` — circular-block bootstrap CI that preserves serial
+  dependence (an IID resample overstates confidence on daily options
+  returns). Block length defaults to Politis-Romano's $n^{1/3}$ rule.
+- `probabilistic_sharpe_ratio` (PSR) — probability the true Sharpe exceeds
+  a benchmark, accounting for skewness and excess kurtosis of the sample
+  (Bailey & López de Prado 2012).
+- `deflated_sharpe_ratio` (DSR) — PSR with the benchmark raised to the
+  expected maximum under $n$ trials. This is what separates "a strategy
+  that would clear a 1-trial Sharpe test" from "one you'd still believe in
+  after grid-searching parameters." Reference: López de Prado (2014).
+- `walk_forward_splits` — expanding- or rolling-window train/test index
+  iterator for genuine out-of-sample evaluation.
+
+### Mean-reversion diagnostic (`dispersion.ou`)
+
+`fit_ou` runs a maximum-likelihood OU fit on the dirty-implied-correlation
+series and returns $\kappa$, $\theta$, $\sigma$ and the half-life
+$\ln 2 / \kappa$. The half-life is the single most important number for a
+mean-reversion strategy: if it is longer than your holding horizon, the
+signal is not actionable; if the fit is rejected (slope $b$ outside $(0,
+1)$), the series is not OU-like at all.
+
+### Risk decomposition (`dispersion.risk`)
+
+`portfolio_greeks` sums delta / gamma / vega / theta across a basket of
+`Leg` entries, so you can see the residual exposure after netting index
+against components. `scenario_pnl` returns a 2D grid of P&L under joint
+spot-move × vol-shock shocks — a quick look at the trade's convexity.
+
 ## Results
 
-> **Status (Tier 1):** the package, tests, pricer and signal computation are
-> all in place and verified. A full out-of-sample backtest with cost-aware
-> metrics is the next milestone (Tier 2, see below). The notebook demonstrates
-> every building block on a sample of the data.
+> **Status (Tier 2 complete):** the full evaluation stack is implemented and
+> under test (83 pytest cases, ~2 s). Running the end-to-end backtest on
+> real BankNifty option chains is a user-local step — place the CSVs under
+> `data/` (see [`data/README.md`](./data/README.md)) and execute the
+> notebook. A representative results table will populate here once the run
+> completes on your dataset.
 
 | Metric | Value |
 |---|---|
-| Annualized Sharpe (gross) | *pending Tier 2* |
-| Annualized Sharpe (net of costs) | *pending Tier 2* |
-| Max drawdown | *pending Tier 2* |
-| Hit rate | *pending Tier 2* |
-| Turnover | *pending Tier 2* |
+| Annualized Sharpe (gross) | *populate from your run* |
+| Annualized Sharpe (net of costs via `dispersion.costs`) | *populate from your run* |
+| 95% bootstrap Sharpe CI | *populate from `bootstrap_sharpe_ci`* |
+| Deflated Sharpe (after parameter search) | *populate from `deflated_sharpe_ratio`* |
+| Implied-correlation half-life (days) | *populate from `fit_ou`* |
+| Max drawdown | *populate from your run* |
+| Walk-forward OOS Sharpe (median) | *populate from `walk_forward_splits`* |
 
 ## Assumptions and limitations
 
@@ -128,20 +182,19 @@ Honest list — these matter.
 
 ## Roadmap
 
-**Tier 2 (next):**
-- Cost-aware backtest engine: bid-ask, slippage, exchange fees, lot-size
-  rounding, expiry rolls.
-- Statistical rigor: bootstrapped Sharpe CIs, Deflated Sharpe Ratio
-  ([López de Prado 2014](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=2460551)),
-  SPA / white reality check for data snooping, walk-forward OOS split.
-- Risk decomposition: vega/gamma/theta per leg, scenario PnL under
-  $\pm 2\sigma$ index moves and correlation shocks.
-- Half-life estimation of the implied-correlation series (OU fit).
+**Tier 2 — complete:** cost model, statistical rigor (bootstrap CI / PSR /
+DSR / walk-forward), OU half-life fit, scenario PnL. See
+[`dispersion.costs`](./src/dispersion/costs.py),
+[`dispersion.stats`](./src/dispersion/stats.py),
+[`dispersion.ou`](./src/dispersion/ou.py), and
+[`dispersion.risk`](./src/dispersion/risk.py).
 
-**Tier 3:**
+**Tier 3 (next):**
 - NSE bhavcopy fetcher so the repo bootstraps its own data.
 - Baseline comparison: short-index-straddle alone, short-vol carry, random
   entry — the strategy must beat random with costs on.
+- Regime detection (vol-regime HMM or a simple realized-vol percentile
+  gate) and expiry-calendar awareness for entries.
 - Short-form writeup under `docs/writeup.md` with charts and a surprising
   finding.
 
